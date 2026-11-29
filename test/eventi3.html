@@ -705,6 +705,14 @@ video {
       return plaintext || payloadB64;
     }
 
+    // 🔐 Base64 UTF-8 safe (per passare gli header al Worker)
+    function b64EncodeUtf8(str) {
+      const bytes = new TextEncoder().encode(str);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+
     // ========== GENERAZIONE LOGHI ==========
     const SERIE_A_TEAMS = [
       'ATALANTA', 'BOLOGNA', 'CAGLIARI', 'COMO', 'CREMONESE', 'FIORENTINA', 'GENOA',
@@ -971,9 +979,9 @@ video {
     }
 
     /* ============================================================
-       Helper: proxa SOLO se c'è un target=
+       Helper: proxa SOLO se c'è un target= o se è un CDN noto
        ============================================================ */
-    function buildProxyUrl(manifestUrl, userAgent) {
+    function buildProxyUrl(manifestUrl, userAgent, headersObj = {}) {
       let target = null;
       try {
         const u = new URL(manifestUrl);
@@ -987,22 +995,50 @@ video {
         finalTarget = target;
         console.log('🎯 Target estratto dal tunnel');
       }
-      // Caso 2: URL già diretto a un CDN DAZN (niente target, ma serve comunque il Worker)
-      else if (/dazn\.com|indazn\.com/i.test(manifestUrl)) {
+      // Caso 2: URL diretto a un CDN DAZN o AMAZON (serve comunque il Worker)
+      else if (/dazn\.com|indazn\.com|amazon\.fastly-edge\.com|aiv-cdn\.net|amazonaws\.com|media-amazon\.com/i.test(manifestUrl)) {
         finalTarget = manifestUrl;
-        console.log('🎯 URL DAZN diretto → uso Worker');
+        console.log('🎯 URL Amazon/DAZN CDN → uso Worker');
       }
       // Caso 3: URL normale → nessun proxy
       else {
-        console.log('ℹ️ URL non-DAZN → diretto (no proxy)');
+        console.log('ℹ️ URL non-DAZN/Amazon → diretto (no proxy)');
         return manifestUrl;
       }
 
       const proxy = pickHealthyProxy();
       let proxyUrl = proxy + encodeURIComponent(finalTarget);
       if (userAgent) proxyUrl += '&ua=' + encodeURIComponent(userAgent);
+      // Passa TUTTI gli header al Worker, così può inoltrarli al CDN
+      if (headersObj && Object.keys(headersObj).length) {
+        try {
+          proxyUrl += '&hdr=' + encodeURIComponent(b64EncodeUtf8(JSON.stringify(headersObj)));
+        } catch (e) {
+          console.warn('⚠️ Impossibile serializzare headers:', e);
+        }
+      }
       console.log('🔗 Worker scelto:', proxy.split('?')[0]);
       return proxyUrl;
+    }
+
+    /* ============================================================
+       Parsing header (JSON o query-string)
+       ============================================================ */
+    function parseStreamHeaders(raw) {
+      if (!raw) return {};
+      raw = raw.trim();
+      if (raw.startsWith('{')) {
+        try { return JSON.parse(raw); } catch (e) {
+          console.warn('⚠️ JSON header malformato:', raw);
+          return {};
+        }
+      }
+      const h = {};
+      raw.split("&").forEach(p => {
+        const i = p.indexOf("=");
+        if (i > 0) h[p.slice(0, i).trim()] = p.slice(i + 1).trim();
+      });
+      return h;
     }
 
     /* ============================================================
@@ -1027,23 +1063,13 @@ video {
       videoContainer.addEventListener('click', showControls);
       showControls();
 
-      // Estrai l'UA dagli header
-      let userAgent = null;
-      if (headersRaw) {
-        headersRaw.split("&").forEach(pair => {
-          const idx = pair.indexOf("=");
-          if (idx > 0) {
-            const k = pair.substring(0, idx).trim().toLowerCase();
-            const v = pair.substring(idx + 1).trim();
-            if (k === 'user-agent') userAgent = v;
-          }
-        });
-      }
+      // Estrai gli header (supporta sia JSON che query-string)
+      const headersObj = parseStreamHeaders(headersRaw);
+      const userAgent = headersObj['User-Agent'] || headersObj['user-agent'] || null;
+      console.log("🎭 Headers parsati:", headersObj);
 
-      console.log("🎭 UA per il Worker:", userAgent);
-
-      // URL finale (proxy SOLO se c'è target)
-      const finalUrl = buildProxyUrl(manifestUrl, userAgent);
+      // URL finale (proxy se DAZN/Amazon o se c'è target=)
+      const finalUrl = buildProxyUrl(manifestUrl, userAgent, headersObj);
       console.log("🔗 URL finale:", finalUrl);
 
       /* ============================================================
@@ -1152,13 +1178,7 @@ video {
 
       // ═══════════════════════════════════════════════════════════════
       // FAILOVER DURANTE LA RIPRODUZIONE
-      // ───────────────────────────────────────────────────────────────
-      // 1) Request filter: se un segmento punta a un Worker esaurito,
-      //    lo riscrive al volo su un Worker sano PRIMA di inviarlo
-      // 2) Response filter: se un Worker risponde 429/503, lo marca
-      //    come "bad" così il prossimo segmento andrà su un altro
       // ═══════════════════════════════════════════════════════════════
-
       shakaPlayer.getNetworkingEngine().registerRequestFilter((type, request) => {
         if (!request.uris || !request.uris[0]) return;
         const original = request.uris[0];
@@ -1254,9 +1274,10 @@ video {
 
         // Retry automatico su errore di rete (prova un altro Worker)
         async function loadWithRetry(attempt = 0) {
-          const url = (attempt === 0) ? finalUrl : buildProxyUrl(manifestUrl, userAgent);
+          const url = (attempt === 0)
+            ? finalUrl
+            : buildProxyUrl(manifestUrl, userAgent, headersObj);
 
-          // Se l'URL è cambiato rispetto al tentativo precedente, logga
           console.log(`▶️ Tentativo ${attempt + 1}/${PROXY_URLS.length}: ${url.split('?')[0]}`);
 
           try {
@@ -1267,10 +1288,6 @@ video {
           } catch (e) {
             console.warn(`❌ Tentativo ${attempt + 1} fallito: code=${e.code} cat=${e.category}`);
 
-            // Prova un altro Worker solo se:
-            // - è un errore di rete (cat=1)
-            // - abbiamo ancora tentativi
-            // - l'URL usa un Worker (non è un CDN diretto)
             const isWorkerUrl = PROXY_URLS.some(p => url.startsWith(p));
 
             if (e.category === 1 && attempt < PROXY_URLS.length - 1 && isWorkerUrl) {
@@ -1278,8 +1295,6 @@ video {
               return loadWithRetry(attempt + 1);
             }
 
-            // Se non è un Worker URL, non ha senso ritentare lo stesso URL
-            // Se non è un Worker URL, non ha senso ritentare lo stesso URL
             if (!isWorkerUrl) {
               console.error('❌ URL diretto non-Worker fallito, nessun retry possibile');
             }
@@ -1288,7 +1303,6 @@ video {
           }
         }
 
-        // ⬇️ CHIAMATA ALLA FUNZIONE (questa era la riga mancante!)
         await loadWithRetry();
         video.play();
         showOverlay('✅ Riproduzione avviata');
